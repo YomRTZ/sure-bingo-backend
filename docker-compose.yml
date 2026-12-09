@@ -1,0 +1,142 @@
+x-node-service: &default-service
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_started
+  networks:
+    - bingo-net
+
+services:
+  nginx:
+    image: nginx:alpine
+    container_name: bingo_gateway
+    ports:
+      - "${NGINX_PORT}:80"
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - player-service
+      - room-service
+      - game-service
+      - admin-service
+    networks:
+      - bingo-net
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: bingo_postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_MULTIPLE_DATABASES: ${POSTGRES_MULTIPLE_DATABASES}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./infra/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - bingo-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: bingo_redis
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    networks:
+      - bingo-net
+
+  player-service:
+    <<: *default-service
+    build: ./services/player-service
+    container_name: bingo_player
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:' + process.env.PORT + '/health', (response) => process.exit(response.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    environment:
+      PORT: ${PLAYER_PORT}
+      NODE_ENV: ${NODE_ENV:-production}
+      ENABLE_TEST_DEPOSITS: ${ENABLE_TEST_DEPOSITS:-false}
+      ENABLE_ADMIN_TEST_CREDITS: ${ENABLE_ADMIN_TEST_CREDITS:-true}
+      REDIS_URL: ${REDIS_URL}
+      DATABASE_URL: ${PLAYER_DB_URL}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
+      TELEGRAM_BOT_TOKEN: ${BOT_TOKEN:-}
+      WEB_APP_ORIGIN: ${WEB_APP_ORIGIN:-${MINI_APP_URL:-http://localhost:5173}}
+
+  room-service:
+    <<: *default-service
+    build: ./services/room-service
+    container_name: bingo_room
+    environment:
+      PORT: ${ROOM_PORT}
+      REDIS_URL: ${REDIS_URL}
+      DATABASE_URL: ${ROOM_DB_URL}
+      PLAYER_SERVICE_URL: http://player-service:${PLAYER_PORT}
+      GAME_SERVICE_URL: http://game-service:${GAME_PORT}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
+      WEB_APP_ORIGIN: ${WEB_APP_ORIGIN:-${MINI_APP_URL:-http://localhost:5173}}
+
+  game-service:
+    <<: *default-service
+    build: ./services/game-service
+    container_name: bingo_game
+    environment:
+      PORT: ${GAME_PORT}
+      REDIS_URL: ${REDIS_URL}
+      DATABASE_URL: ${GAME_DB_URL}
+      PLAYER_SERVICE_URL: http://player-service:${PLAYER_PORT}
+      ROOM_SERVICE_URL: http://room-service:${ROOM_PORT}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
+      WEB_APP_ORIGIN: ${WEB_APP_ORIGIN:-${MINI_APP_URL:-http://localhost:5173}}
+
+  admin-service:
+    <<: *default-service
+    build: ./services/admin-service
+    container_name: bingo_admin
+    environment:
+      PORT: ${ADMIN_PORT}
+      DATABASE_URL: ${ADMIN_DB_URL}
+      ROOM_SERVICE_URL: http://room-service:${ROOM_PORT}
+      PLAYER_SERVICE_URL: http://player-service:${PLAYER_PORT}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
+      ADMIN_TELEGRAM_IDS: ${ADMIN_TELEGRAM_IDS:-}
+      WEB_APP_ORIGIN: ${WEB_APP_ORIGIN:-${MINI_APP_URL:-http://localhost:5173}}
+
+  telegram-bot:
+    build: ./services/telegram-bot
+    container_name: bingo_telegram_bot
+    restart: unless-stopped
+    depends_on:
+      player-service:
+        condition: service_healthy
+    environment:
+      TELEGRAM_BOT_TOKEN: ${BOT_TOKEN:-}
+      MINI_APP_URL: ${MINI_APP_URL:-}
+      SUPPORT_USERNAME: ${SUPPORT_USERNAME:-}
+      PLAYER_SERVICE_URL: ${PLAYER_SERVICE_URL:-http://player-service:${PLAYER_PORT}}
+      INTERNAL_API_KEY: ${INTERNAL_API_KEY}
+      NODE_ENV: ${NODE_ENV:-production}
+      ENABLE_TEST_DEPOSITS: ${ENABLE_TEST_DEPOSITS:-false}
+      TELEGRAM_BOT_MODE: ${TELEGRAM_BOT_MODE:-polling}
+      WELCOME_IMAGE_PATH: /app/assets/sure-bingo-logo.png
+    networks:
+      - bingo-net
+
+networks:
+  bingo-net:
+    driver: bridge
+
+volumes:
+  pg_data:
+  redis_data:
